@@ -5,237 +5,276 @@ const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
 const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    fetchLatestBaileysVersion
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion
 } = require('@whiskeysockets/baileys');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-    cors: { origin: '*' }
+  cors: { origin: '*' }
 });
 
-app.use(express.static(__dirname));
+app.use(express.static(path.join(__dirname, 'public')));
 
-const activeSockets = new Map();
-
-function normalizePhoneToJid(phoneOrJid) {
-    const raw = String(phoneOrJid || '').trim();
-    if (!raw) return '';
-    if (raw.includes('@s.whatsapp.net') || raw.includes('@g.us')) {
-        return raw;
-    }
-    const digits = raw.replace(/\D/g, '');
-    return digits ? `${digits}@s.whatsapp.net` : '';
+const AUTH_DIR = process.env.AUTH_DIR || path.join(__dirname, 'auth_info');
+if (!fs.existsSync(AUTH_DIR)) {
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
 }
 
-function extractTextFromMessage(msg) {
-    const m = msg?.message;
-    if (!m) return '';
-    return (
-        m.conversation ||
-        m.extendedTextMessage?.text ||
-        m.imageMessage?.caption ||
-        m.videoMessage?.caption ||
-        (m.imageMessage ? '[Imagen]' : '') ||
-        (m.audioMessage ? '[Audio]' : '') ||
-        (m.videoMessage ? '[Video]' : '') ||
-        (m.documentMessage ? '[Documento]' : '') ||
-        ''
-    );
+let sock = null;
+let isStarting = false;
+let isConnected = false;
+const chatsStore = new Map();
+const messagesStore = new Map();
+
+function getSortedChats() {
+  return Array.from(chatsStore.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
 }
 
-async function startWhatsAppSession(username, targetSocketId = null) {
-    const cleanUser = String(username || '').trim().toLowerCase();
-    if (!cleanUser) return;
+function extractText(msg) {
+  const m = msg?.message;
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    (m.imageMessage ? '[Imagen]' : '') ||
+    (m.videoMessage ? '[Video]' : '') ||
+    (m.audioMessage ? '[Audio]' : '') ||
+    (m.documentMessage ? '[Documento]' : '') ||
+    '[Mensaje]'
+  );
+}
 
-    const sessionFolder = path.join(__dirname, 'sessions', `session_${cleanUser}`);
-    fs.mkdirSync(sessionFolder, { recursive: true });
+function saveMessage(chatId, rawMsg) {
+  if (!chatId || chatId === 'status@broadcast') return null;
+  const text = extractText(rawMsg);
+  if (!text) return null;
 
-    if (activeSockets.has(cleanUser)) {
-        const existing = activeSockets.get(cleanUser);
-        if (existing.isConnected) {
-            io.to(cleanUser).emit('wa_connected', {
-                username: cleanUser,
-                phone: existing.phone || 'Vinculado'
-            });
-            return;
-        }
-        if (existing.lastQr && targetSocketId) {
-            io.to(targetSocketId).emit('wa_qr', {
-                username: cleanUser,
-                qr: existing.lastQr
-            });
-            return;
-        }
+  const fromMe = Boolean(rawMsg.key?.fromMe);
+  const id = rawMsg.key?.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const ts = Number(rawMsg.messageTimestamp || Math.floor(Date.now() / 1000));
+
+  const list = messagesStore.get(chatId) || [];
+  if (list.some((item) => item.id === id)) return null;
+
+  const formatted = { id, chatId, fromMe, text, ts };
+  list.push(formatted);
+  list.sort((a, b) => a.ts - b.ts);
+  messagesStore.set(chatId, list.slice(-100));
+
+  const prev = chatsStore.get(chatId) || {
+    id: chatId,
+    name: rawMsg.pushName || chatId.split('@')[0],
+    lastMessage: text,
+    ts
+  };
+
+  chatsStore.set(chatId, {
+    ...prev,
+    name: !fromMe && rawMsg.pushName ? rawMsg.pushName : prev.name,
+    lastMessage: text,
+    ts: Math.max(prev.ts || 0, ts)
+  });
+
+  return formatted;
+}
+
+async function startWhatsApp(forceNew = false) {
+  if (isStarting) return sock;
+  isStarting = true;
+
+  try {
+    if (forceNew && sock) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.end(undefined);
+      } catch (_) {}
+      sock = null;
     }
 
-    const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
-    const { version } = await fetchLatestBaileysVersion();
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+    } catch (_) {
+      version = undefined;
+    }
 
-    const sock = makeWASocket({
-        version,
-        logger: pino({ level: 'silent' }),
-        auth: state,
-        printQRInTerminal: false,
-        browser: ['WhatsApp Web Portal', 'Chrome', '1.0.0']
-    });
+    const socketConfig = {
+      logger: pino({ level: 'silent' }),
+      auth: state,
+      printQRInTerminal: false,
+      browser: ['Ubuntu', 'Chrome', '22.04.4']
+    };
+    if (version) socketConfig.version = version;
 
-    const meta = { sock, isConnected: false, lastQr: null, phone: null };
-    activeSockets.set(cleanUser, meta);
+    sock = makeWASocket(socketConfig);
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect } = update;
 
-        if (qr) {
-            meta.lastQr = qr;
-            meta.isConnected = false;
-            io.to(cleanUser).emit('wa_qr', { username: cleanUser, qr });
+      if (connection === 'open') {
+        isConnected = true;
+        console.log('WhatsApp conectado correctamente');
+        io.emit('wa-status', { connected: true });
+        io.emit('chats-update', getSortedChats());
+      }
+
+      if (connection === 'close') {
+        isConnected = false;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        console.log('Conexion cerrada. Codigo:', statusCode, 'LoggedOut:', loggedOut);
+        io.emit('wa-status', { connected: false, loggedOut });
+
+        if (loggedOut) {
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          fs.mkdirSync(AUTH_DIR, { recursive: true });
         }
 
-        if (connection === 'open') {
-            meta.isConnected = true;
-            meta.lastQr = null;
-            const rawId = sock.user?.id || '';
-            const phoneNumber = rawId.split(':')[0] || 'Vinculado';
-            meta.phone = `+${phoneNumber}`;
-
-            io.to(cleanUser).emit('wa_connected', {
-                username: cleanUser,
-                phone: meta.phone
-            });
-        }
-
-        if (connection === 'close') {
-            meta.isConnected = false;
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-
-            if (statusCode === DisconnectReason.loggedOut) {
-                fs.rmSync(sessionFolder, { recursive: true, force: true });
-                activeSockets.delete(cleanUser);
-                io.to(cleanUser).emit('wa_logged_out', { username: cleanUser });
-            } else if (shouldReconnect) {
-                activeSockets.delete(cleanUser);
-                setTimeout(() => startWhatsAppSession(cleanUser), 1500);
-            }
-        }
+        isStarting = false;
+        setTimeout(() => {
+          startWhatsApp(false);
+        }, 2500);
+        return;
+      }
     });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify' || !Array.isArray(messages)) return;
+    sock.ev.on('messaging-history.set', ({ chats = [], messages = [] }) => {
+      for (const c of chats) {
+        if (!c.id || c.id === 'status@broadcast') continue;
+        const existing = chatsStore.get(c.id) || {};
+        chatsStore.set(c.id, {
+          id: c.id,
+          name: c.name || c.subject || existing.name || c.id.split('@')[0],
+          lastMessage: existing.lastMessage || '',
+          ts: existing.ts || Number(c.conversationTimestamp || 0)
+        });
+      }
 
-        for (const msg of messages) {
-            if (!msg.message) continue;
-            const jid = msg.key?.remoteJid || '';
-            if (!jid || jid === 'status@broadcast') continue;
+      for (const m of messages) {
+        const chatId = m.key?.remoteJid;
+        if (chatId) saveMessage(chatId, m);
+      }
 
-            const text = extractTextFromMessage(msg);
-            if (!text) continue;
-
-            const fromMe = Boolean(msg.key?.fromMe);
-            const senderName = fromMe ? 'Tú' : (msg.pushName || jid.split('@')[0]);
-            const timestamp = Number(msg.messageTimestamp || Math.floor(Date.now() / 1000)) * 1000;
-
-            io.to(cleanUser).emit('wa_message', {
-                username: cleanUser,
-                jid,
-                senderName,
-                text,
-                fromMe,
-                timestamp
-            });
-        }
+      io.emit('chats-update', getSortedChats());
     });
-}
 
-async function logoutWhatsAppSession(username) {
-    const cleanUser = String(username || '').trim().toLowerCase();
-    const sessionFolder = path.join(__dirname, 'sessions', `session_${cleanUser}`);
-    const existing = activeSockets.get(cleanUser);
+    sock.ev.on('chats.upsert', (chats = []) => {
+      for (const c of chats) {
+        if (!c.id || c.id === 'status@broadcast') continue;
+        const existing = chatsStore.get(c.id) || {};
+        chatsStore.set(c.id, {
+          id: c.id,
+          name: c.name || c.subject || existing.name || c.id.split('@')[0],
+          lastMessage: existing.lastMessage || '',
+          ts: existing.ts || Number(c.conversationTimestamp || 0)
+        });
+      }
+      io.emit('chats-update', getSortedChats());
+    });
 
-    try {
-        if (existing?.sock) {
-            await existing.sock.logout();
+    sock.ev.on('messages.upsert', ({ messages = [] }) => {
+      let updated = false;
+      for (const m of messages) {
+        const chatId = m.key?.remoteJid;
+        const saved = saveMessage(chatId, m);
+        if (saved) {
+          updated = true;
+          io.emit('new-message', saved);
         }
-    } catch (_) {}
+      }
+      if (updated) {
+        io.emit('chats-update', getSortedChats());
+      }
+    });
 
-    activeSockets.delete(cleanUser);
-    fs.rmSync(sessionFolder, { recursive: true, force: true });
-    io.to(cleanUser).emit('wa_logged_out', { username: cleanUser });
+    isStarting = false;
+    return sock;
+  } catch (err) {
+    isStarting = false;
+    console.error('Error iniciando Baileys:', err.message);
+    throw err;
+  }
 }
 
 io.on('connection', (socket) => {
-    socket.on('join_client_room', ({ username }) => {
-        if (!username) return;
-        const cleanUser = username.trim().toLowerCase();
-        socket.join(cleanUser);
-        startWhatsAppSession(cleanUser, socket.id);
+  socket.emit('wa-status', { connected: isConnected });
+  socket.emit('chats-update', getSortedChats());
+
+  socket.on('request-pairing-code', async (rawPhone) => {
+    try {
+      const phone = String(rawPhone || '').replace(/\D/g, '');
+      if (!phone || phone.length < 8) {
+        return socket.emit('pairing-error', 'Ingresa un numero valido con codigo de pais (ej: 595981123456).');
+      }
+
+      if (!sock) {
+        await startWhatsApp(false);
+      }
+
+      let retries = 0;
+      while ((!sock || typeof sock.requestPairingCode !== 'function') && retries < 15) {
+        await new Promise((r) => setTimeout(r, 400));
+        retries++;
+      }
+
+      if (!sock || typeof sock.requestPairingCode !== 'function') {
+        await startWhatsApp(true);
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+
+      const code = await sock.requestPairingCode(phone);
+      const formattedCode = code.match(/.{1,4}/g)?.join('-') || code;
+      socket.emit('pairing-code', formattedCode);
+    } catch (err) {
+      console.error('Error generando codigo:', err);
+      socket.emit('pairing-error', 'No se pudo generar el codigo: ' + err.message);
+    }
+  });
+
+  socket.on('get-messages', (chatId) => {
+    socket.emit('chat-messages', {
+      chatId,
+      messages: messagesStore.get(chatId) || []
     });
+  });
 
-    socket.on('request_new_qr', ({ username }) => {
-        if (!username) return;
-        const cleanUser = username.trim().toLowerCase();
-        const existing = activeSockets.get(cleanUser);
-        if (existing?.sock) {
-            try { existing.sock.end(undefined); } catch (_) {}
-            activeSockets.delete(cleanUser);
+  socket.on('send-message', async ({ chatId, text }) => {
+    try {
+      if (!sock || !isConnected || !chatId || !text) return;
+      const sent = await sock.sendMessage(chatId, { text });
+      if (sent) {
+        const saved = saveMessage(chatId, sent);
+        if (saved) {
+          io.emit('new-message', saved);
+          io.emit('chats-update', getSortedChats());
         }
-        startWhatsAppSession(cleanUser, socket.id);
-    });
+      }
+    } catch (err) {
+      socket.emit('send-error', 'Error al enviar mensaje: ' + err.message);
+    }
+  });
+});
 
-    socket.on('logout_whatsapp', ({ username }) => {
-        logoutWhatsAppSession(username);
-    });
-
-    socket.on('send_wa_message', async ({ username, to, text, tempId }) => {
-        const cleanUser = String(username || '').trim().toLowerCase();
-        const cleanText = String(text || '').trim();
-        const jid = normalizePhoneToJid(to);
-
-        if (!cleanUser || !jid || !cleanText) {
-            socket.emit('wa_send_error', {
-                tempId,
-                error: 'Indica un número válido y un mensaje.'
-            });
-            return;
-        }
-
-        const session = activeSockets.get(cleanUser);
-        if (!session || !session.isConnected || !session.sock) {
-            socket.emit('wa_send_error', {
-                tempId,
-                error: 'El WhatsApp de este cliente no está conectado.'
-            });
-            return;
-        }
-
-        try {
-            await session.sock.sendMessage(jid, { text: cleanText });
-            const payload = {
-                username: cleanUser,
-                jid,
-                senderName: 'Tú',
-                text: cleanText,
-                fromMe: true,
-                timestamp: Date.now(),
-                tempId
-            };
-            io.to(cleanUser).emit('wa_message', payload);
-        } catch (err) {
-            socket.emit('wa_send_error', {
-                tempId,
-                error: 'No se pudo enviar el mensaje por WhatsApp.'
-            });
-        }
-    });
+app.get('/health', (_req, res) => {
+  res.json({
+    ok: true,
+    connected: isConnected,
+    chatsCount: chatsStore.size
+  });
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-    console.log(`Servidor corriendo en puerto ${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('Servidor listo en puerto', PORT);
+  startWhatsApp(false).catch(() => {});
 });
